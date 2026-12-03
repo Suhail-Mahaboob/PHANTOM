@@ -1,0 +1,8 @@
+{
+  "camera_width": 960,
+  "camera_height": 540,
+  "mirror_preview": true,
+  "default_effect": "Original Camera",
+  "invisibility_tolerance": 12,
+  "pose_model_complexity": 0
+}
