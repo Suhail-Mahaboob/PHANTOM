@@ -22,26 +22,166 @@
 <section class="manifesto" id="about"><div><div class="eyebrow">06 / THE PROJECT</div><h2>NOT A FILTER.<br>A POINT OF VIEW.</h2><p>PHANTOM is an independent visual-effects studio exploring the boundary between camera input and visual interpretation. Its monochrome interface frames a full-colour live image and a small set of experimental effects.</p><p>The desktop application uses Python, OpenCV, MediaPipe and PySide6. This companion web edition recreates the camera workflow in-browser; its X-Ray treatment is intentionally simpler than the desktop pose-driven effect.</p></div><div class="specs"><div class="spec"><strong>DESKTOP</strong><span>Python · OpenCV · PySide6</span></div><div class="spec"><strong>WEB DEMO</strong><span>HTML · CSS · JavaScript Canvas</span></div><div class="spec"><strong>INPUT</strong><span>Built-in / USB webcam</span></div><div class="spec"><strong>PROCESSING</strong><span>Local on-device</span></div><div class="spec"><strong>INVISIBILITY</strong><span>Multi-colour HSV key + background plate</span></div><div class="spec"><strong>RELEASE</strong><span>Build 004 · Web companion</span></div></div></section>
 <footer class="footer"><span>© PHANTOM LABS / INDEPENDENT PROJECT</span><span>DESIGNED TO SEE DIFFERENTLY</span><span>BUILD 004 · WEB COMPANION</span></footer>
 </main><video id="source" autoplay playsinline muted style="display:none"></video><div class="toast" id="toast"></div>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/holistic/holistic.js"></script>
 <script>
 (()=>{'use strict';
-const $=id=>document.getElementById(id),video=$('source'),canvas=$('view'),ctx=canvas.getContext('2d',{willReadFrequently:true});let stream=null,raf=0,mode='original',sampling=false,samples=[],background=null,recorder=null,chunks=[],recordStream=null;
+const $=id=>document.getElementById(id),video=$('source'),canvas=$('view'),ctx=canvas.getContext('2d',{willReadFrequently:true});let stream=null,raf=0,mode='original',sampling=false,samples=[],background=null,recorder=null,chunks=[],recordStream=null,holistic=null,trackerBusy=false,trackerResults=null,trackerInit=null,trackerWarned=false;
 const toast=msg=>{const el=$('toast');el.textContent=msg;el.classList.add('show');clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.classList.remove('show'),2400)};
 function status(on){$('status').classList.toggle('live',on);$('status').innerHTML=`<i class="dot"></i> CAMERA ${on?'LIVE':'OFFLINE'}`;$('placeholder').classList.toggle('hidden',on);['photo','record','sample','captureBg'].forEach(id=>$(id).disabled=!on);$('clearSamples').disabled=!samples.length;$('resetBg').disabled=!background;$('start').disabled=on}
 async function scan(){try{if(!navigator.mediaDevices?.enumerateDevices)throw Error('Camera API unavailable. Use localhost or HTTPS.');const devices=await navigator.mediaDevices.enumerateDevices(),cams=devices.filter(d=>d.kind==='videoinput'),sel=$('camera'),previous=sel.value;sel.innerHTML='';cams.forEach((d,i)=>{const o=document.createElement('option');o.value=d.deviceId;o.textContent=d.label||`Camera ${i+1}`;sel.append(o)});if(previous&&cams.some(c=>c.deviceId===previous))sel.value=previous;if(!cams.length){sel.innerHTML='<option value="">No camera found</option>'}toast(`${cams.length} camera(s) found`)}catch(e){toast(e.message)}}
-async function start(){try{if(stream)stop();const id=$('camera').value;stream=await navigator.mediaDevices.getUserMedia({audio:false,video:id?{deviceId:{exact:id},width:{ideal:960},height:{ideal:540},frameRate:{ideal:30}}:{width:{ideal:960},height:{ideal:540},frameRate:{ideal:30}}});video.srcObject=stream;await video.play();canvas.width=video.videoWidth||960;canvas.height=video.videoHeight||540;$('resolution').textContent=`INPUT: ${canvas.width} × ${canvas.height}`;status(true);await scan();draw();toast('Camera initialized')}catch(e){stream=null;status(false);toast(e.name==='NotAllowedError'?'Camera permission denied. Allow access in browser settings.':e.message)}}
+async function start(){try{if(stream)stop();const id=$('camera').value;stream=await navigator.mediaDevices.getUserMedia({audio:false,video:id?{deviceId:{exact:id},width:{ideal:960},height:{ideal:540},frameRate:{ideal:30}}:{width:{ideal:960},height:{ideal:540},frameRate:{ideal:30}}});video.srcObject=stream;await video.play();initAnatomyTracker();canvas.width=video.videoWidth||960;canvas.height=video.videoHeight||540;$('resolution').textContent=`INPUT: ${canvas.width} × ${canvas.height}`;status(true);await scan();draw();toast('Camera initialized')}catch(e){stream=null;status(false);toast(e.name==='NotAllowedError'?'Camera permission denied. Allow access in browser settings.':e.message)}}
 function stop(){cancelAnimationFrame(raf);if(recorder&&recorder.state!=='inactive')recorder.stop();if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;status(false);ctx.clearRect(0,0,canvas.width,canvas.height);$('resolution').textContent='INPUT: NONE'}
 function rgbToHsv(r,g,b){r/=255;g/=255;b/=255;const max=Math.max(r,g,b),min=Math.min(r,g,b),d=max-min;let h=0;if(d){if(max===r)h=((g-b)/d)%6;else if(max===g)h=(b-r)/d+2;else h=(r-g)/d+4;h*=30;if(h<0)h+=180}return[h*1, max===0?0:d/max*255,max*255]}
-function sampleAt(clientX,clientY){const rect=canvas.getBoundingClientRect(),x=Math.max(0,Math.min(canvas.width-1,Math.floor((clientX-rect.left)/rect.width*canvas.width))),y=Math.max(0,Math.min(canvas.height-1,Math.floor((clientY-rect.top)/rect.height*canvas.height)));const data=ctx.getImageData(Math.max(0,x-4),Math.max(0,y-4),Math.min(9,canvas.width-Math.max(0,x-4)),Math.min(9,canvas.height-Math.max(0,y-4))).data;let vals=[];for(let i=0;i<data.length;i+=4)vals.push(rgbToHsv(data[i],data[i+1],data[i+2]));vals.sort((a,b)=>a[1]-b[1]);const hsv=vals[Math.floor(vals.length/2)];if(hsv[1]<35||hsv[2]<28){toast('Choose a visible coloured cloth patch, not white, grey or very dark fabric.');return}if(samples.some(s=>Math.min(Math.abs(s.h-hsv[0]),180-Math.abs(s.h-hsv[0]))<5)){toast('That colour is already sampled.');return}samples.push({h:hsv[0],s:hsv[1],v:hsv[2],rgb:[data[0],data[1],data[2]]});renderSwatches();$('sampleStatus').textContent=`${samples.length} colour(s) sampled. Click another distinct cloth colour.`;toast(`Colour ${samples.length} sampled`)}
+function sampleAt(clientX,clientY){const rect=canvas.getBoundingClientRect(),x=Math.max(0,Math.min(canvas.width-1,canvas.width-1-Math.floor((clientX-rect.left)/rect.width*canvas.width))),y=Math.max(0,Math.min(canvas.height-1,Math.floor((clientY-rect.top)/rect.height*canvas.height)));const data=ctx.getImageData(Math.max(0,x-4),Math.max(0,y-4),Math.min(9,canvas.width-Math.max(0,x-4)),Math.min(9,canvas.height-Math.max(0,y-4))).data;let vals=[];for(let i=0;i<data.length;i+=4)vals.push(rgbToHsv(data[i],data[i+1],data[i+2]));vals.sort((a,b)=>a[1]-b[1]);const hsv=vals[Math.floor(vals.length/2)];if(hsv[1]<35||hsv[2]<28){toast('Choose a visible coloured cloth patch, not white, grey or very dark fabric.');return}if(samples.some(s=>Math.min(Math.abs(s.h-hsv[0]),180-Math.abs(s.h-hsv[0]))<5)){toast('That colour is already sampled.');return}samples.push({h:hsv[0],s:hsv[1],v:hsv[2],rgb:[data[0],data[1],data[2]]});renderSwatches();$('sampleStatus').textContent=`${samples.length} colour(s) sampled. Click another distinct cloth colour.`;toast(`Colour ${samples.length} sampled`)}
 function renderSwatches(){$('swatches').innerHTML='';samples.forEach((s,i)=>{const el=document.createElement('span');el.className='swatch';el.style.background=`rgb(${s.rgb.join(',')})`;el.title=`Sample ${i+1}`;const b=document.createElement('button');b.textContent='×';b.title='Remove sample';b.onclick=()=>{samples.splice(i,1);renderSwatches();$('sampleStatus').textContent=`${samples.length} colour(s) sampled.`;status(!!stream)};el.append(b);$('swatches').append(el)});$('clearSamples').disabled=!samples.length}
 function blurMask(mask,w,h,r=2){const out=new Float32Array(mask.length);for(let y=0;y<h;y++)for(let x=0;x<w;x++){let sum=0,n=0;for(let yy=Math.max(0,y-r);yy<=Math.min(h-1,y+r);yy++)for(let xx=Math.max(0,x-r);xx<=Math.min(w-1,x+r);xx++){sum+=mask[yy*w+xx];n++}out[y*w+x]=sum/n}return out}
 function processInvisibility(img){if(!background||!samples.length)return img;const d=img.data,w=img.width,h=img.height,bg=background.data;if(background.width!==w||background.height!==h)return img;const tol=Number($('tolerance').value),mask=new Float32Array(w*h);for(let p=0,i=0;p<mask.length;p++,i+=4){const hsv=rgbToHsv(d[i],d[i+1],d[i+2]);let hit=false;for(const s of samples){const hd=Math.min(Math.abs(hsv[0]-s.h),180-Math.abs(hsv[0]-s.h));if(hd<=tol&&hsv[1]>=Math.max(20,s.s*.28)&&hsv[2]>=Math.max(18,s.v*.22)){hit=true;break}}mask[p]=hit?1:0}const soft=blurMask(mask,w,h,2);for(let p=0,i=0;p<mask.length;p++,i+=4){const a=Math.max(0,Math.min(1,soft[p]));if(a>.015){d[i]=d[i]*(1-a)+bg[i]*a;d[i+1]=d[i+1]*(1-a)+bg[i+1]*a;d[i+2]=d[i+2]*(1-a)+bg[i+2]*a}}return img}
 function processXray(img){const d=img.data;for(let i=0;i<d.length;i+=4){const lum=.2126*d[i]+.7152*d[i+1]+.0722*d[i+2],v=Math.max(0,Math.min(255,(255-lum)*.72));d[i]=v*.48;d[i+1]=v*.82;d[i+2]=v*1.05}return img}
-function draw(){if(!stream||video.readyState<2)return;ctx.drawImage(video,0,0,canvas.width,canvas.height);if(mode!=='original'){let img=ctx.getImageData(0,0,canvas.width,canvas.height);if(mode==='xray')img=processXray(img);if(mode==='invisibility')img=processInvisibility(img);ctx.putImageData(img,0,0)}$('modeLabel').textContent=`MODE: ${mode.toUpperCase()}`;raf=requestAnimationFrame(draw)}
+
+function initAnatomyTracker(){
+  if(trackerInit)return trackerInit;
+  trackerInit=(async()=>{
+    if(!window.Holistic)throw new Error('MediaPipe Holistic library did not load');
+    holistic=new Holistic({locateFile:file=>`https://cdn.jsdelivr.net/npm/@mediapipe/holistic/${file}`});
+    holistic.setOptions({
+      modelComplexity:1,
+      smoothLandmarks:true,
+      enableSegmentation:false,
+      smoothSegmentation:false,
+      refineFaceLandmarks:true,
+      minDetectionConfidence:.55,
+      minTrackingConfidence:.55
+    });
+    holistic.onResults(results=>{trackerResults=results;});
+    await holistic.initialize();
+    toast('Anatomical tracking ready');
+  })().catch(err=>{
+    console.error('PHANTOM tracker:',err);
+    if(!trackerWarned){toast('Body tracking unavailable — check internet connection');trackerWarned=true;}
+    trackerInit=null;
+  });
+  return trackerInit;
+}
+function requestTrackerFrame(){
+  if(mode!=='xray'||!holistic||trackerBusy||!stream||video.readyState<2)return;
+  trackerBusy=true;
+  holistic.send({image:video}).catch(err=>console.warn('Tracker frame:',err)).finally(()=>{trackerBusy=false;});
+}
+const P=(landmarks,index)=>{const p=landmarks&&landmarks[index];return p&&Number.isFinite(p.x)&&Number.isFinite(p.y)?{x:p.x*canvas.width,y:p.y*canvas.height,z:p.z||0,v:p.visibility===undefined?1:p.visibility}:null;};
+function line(a,b,width=3,alpha=1){
+  if(!a||!b)return;
+  ctx.save();ctx.globalAlpha=alpha;ctx.lineCap='round';ctx.lineJoin='round';
+  ctx.strokeStyle='#bdfaff';ctx.lineWidth=width+3;ctx.shadowColor='#20dfff';ctx.shadowBlur=13;ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();
+  ctx.shadowBlur=5;ctx.strokeStyle='#f1ffff';ctx.lineWidth=width;ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();ctx.restore();
+}
+function joint(p,r=4){
+  if(!p)return;
+  ctx.save();ctx.fillStyle='#f4ffff';ctx.shadowColor='#20dfff';ctx.shadowBlur=14;ctx.beginPath();ctx.arc(p.x,p.y,r,0,Math.PI*2);ctx.fill();ctx.restore();
+}
+function curve(points,width=2.5,alpha=.95){
+  if(points.some(p=>!p))return;
+  ctx.save();ctx.globalAlpha=alpha;ctx.strokeStyle='#d9fcff';ctx.lineWidth=width;ctx.lineCap='round';ctx.lineJoin='round';ctx.shadowColor='#24dfff';ctx.shadowBlur=11;
+  ctx.beginPath();ctx.moveTo(points[0].x,points[0].y);
+  if(points.length===3)ctx.quadraticCurveTo(points[1].x,points[1].y,points[2].x,points[2].y);
+  else if(points.length===4)ctx.bezierCurveTo(points[1].x,points[1].y,points[2].x,points[2].y,points[3].x,points[3].y);
+  ctx.stroke();ctx.restore();
+}
+function midpoint(a,b,t=.5){return a&&b?{x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t}:null;}
+function drawLimb(a,b,c){
+  if(!a||!b||!c)return;
+  line(a,b,4);line(b,c,3.2);
+  // A second, slightly offset forearm line suggests the radius and ulna.
+  const dx=c.x-b.x,dy=c.y-b.y,len=Math.hypot(dx,dy)||1,off=3.2;
+  const n={x:-dy/len*off,y:dx/len*off};
+  line({x:b.x+n.x,y:b.y+n.y},{x:c.x+n.x,y:c.y+n.y},1.7,.9);
+  joint(a,3.5);joint(b,4);joint(c,3.5);
+}
+function drawHand(hand){
+  if(!hand||hand.length<21)return;
+  const pts=hand.map((_,i)=>P(hand,i));
+  const chains=[[0,1,2,3,4],[0,5,6,7,8],[0,9,10,11,12],[0,13,14,15,16],[0,17,18,19,20]];
+  chains.forEach((chain,ci)=>{
+    for(let i=0;i<chain.length-1;i++){
+      const a=pts[chain[i]],b=pts[chain[i+1]];
+      line(a,b,ci===0?2.5:2.1,.98);joint(b,2.5);
+    }
+  });
+  // Wrist and metacarpal fan.
+  [5,9,13,17].forEach(i=>line(pts[0],pts[i],1.4,.75));
+  joint(pts[0],3.5);
+}
+function drawFace(face){
+  if(!face||face.length<300)return;
+  const q=i=>P(face,i);
+  const outline=[10,338,297,332,284,251,389,356,454,323,361,288,397,365,379,378,400,377,152,148,176,149,150,136,172,58,132,93,234,127,162,21,54,103,67,109].map(q);
+  for(let i=0;i<outline.length;i++)line(outline[i],outline[(i+1)%outline.length],2.1,.8);
+  // Eye sockets follow the actual face mesh rather than a fixed cartoon mask.
+  [[33,160,158,133,153,144,33],[362,385,387,263,373,380,362]].forEach(loop=>{
+    const pts=loop.map(q);for(let i=0;i<pts.length-1;i++)line(pts[i],pts[i+1],2.2,1);
+  });
+  // Nasal bridge and cheek/jaw structure.
+  [[168,6,197,195,5,4],[234,93,132,172,136],[454,323,361,397,365]].forEach(chain=>{
+    for(let i=0;i<chain.length-1;i++)line(q(chain[i]),q(chain[i+1]),1.8,.78);
+  });
+  const noseTop=q(168),noseTip=q(4),noseL=q(98),noseR=q(327);
+  curve([noseL,midpoint(noseL,noseTip),noseTip],1.8,.8);
+  curve([noseTip,midpoint(noseTip,noseR),noseR],1.8,.8);
+  // Mandible and teeth marks.
+  const jaw=[172,136,150,149,176,148,152,377,400,378,379,365,397].map(q);
+  for(let i=0;i<jaw.length-1;i++)line(jaw[i],jaw[i+1],2,.85);
+  const ml=q(61),mr=q(291),mt=q(13),mb=q(14);
+  if(ml&&mr&&mt&&mb){
+    curve([ml,mt,mr],1.8,.85);
+    for(let i=1;i<=7;i++){const t=i/8,a=midpoint(ml,mr,t);if(a){const b={x:a.x+(mb.x-mt.x)*.18,y:a.y+(mb.y-mt.y)*.18};line(a,b,1.1,.7);}}
+  }
+}
+function drawAnatomy(){
+  const r=trackerResults;if(!r||!r.poseLandmarks)return;
+  const lm=r.poseLandmarks;
+  const nose=P(lm,0),ls=P(lm,11),rs=P(lm,12),le=P(lm,13),re=P(lm,14),lw=P(lm,15),rw=P(lm,16),lh=P(lm,23),rh=P(lm,24),lk=P(lm,25),rk=P(lm,26),la=P(lm,27),ra=P(lm,28);
+  const neck=midpoint(ls,rs),pelvis=midpoint(lh,rh),sternum=neck&&pelvis?{x:neck.x*.25+pelvis.x*.75,y:neck.y*.25+pelvis.y*.75}:null;
+  // Clavicles, rib cage and sternum.
+  if(ls&&rs&&neck&&pelvis&&sternum){
+    line(ls,neck,3);line(neck,rs,3);
+    line(neck,sternum,3.3);
+    const width=Math.hypot(rs.x-ls.x,rs.y-ls.y);
+    const ribHalf=width*.39;
+    const shoulderY=neck.y+width*.10, lowerY=pelvis.y-width*.12;
+    for(let i=0;i<6;i++){
+      const t=i/6, y=shoulderY+(lowerY-shoulderY)*t;
+      const spread=ribHalf*(.82+.18*Math.sin(Math.PI*t));
+      const centerX=sternum.x;
+      const bow=width*(.07+.025*Math.sin(Math.PI*t));
+      curve([{x:centerX,y:y-width*.025},{x:centerX-spread*.52,y:y-bow},{x:centerX-spread,y:y+width*.025}],2.1,.9);
+      curve([{x:centerX,y:y-width*.025},{x:centerX+spread*.52,y:y-bow},{x:centerX+spread,y:y+width*.025}],2.1,.9);
+    }
+    // Lower rib margin.
+    curve([{x:sternum.x-ribHalf,y:lowerY},{x:sternum.x,y:lowerY+width*.09},{x:sternum.x+ribHalf,y:lowerY}],2.4,.9);
+    // Vertebral column: individual vertebrae following neck-to-pelvis axis.
+    for(let i=0;i<13;i++){const t=i/12,p=midpoint(neck,pelvis,t);if(p){const rr=2.2+(1-t)*.8;joint(p,rr);}}
+    // Pelvic ring / iliac crests.
+    const pelvisTop={x:pelvis.x,y:pelvis.y-width*.045},pelvisBottom={x:pelvis.x,y:pelvis.y+width*.13};
+    curve([{x:lh.x,y:lh.y},{x:pelvisTop.x-width*.13,y:pelvisTop.y+width*.04},pelvisBottom],2.8,1);
+    curve([pelvisBottom,{x:pelvisTop.x+width*.13,y:pelvisTop.y+width*.04},{x:rh.x,y:rh.y}],2.8,1);
+    line(lh,pelvis,2);line(pelvis,rh,2);
+    joint(neck,3);joint(sternum,3);joint(pelvis,3);
+  }
+  // Upper limbs and long bones.
+  drawLimb(ls,le,lw);drawLimb(rs,re,rw);
+  // Legs when visible.
+  if(lh&&lk&&la)drawLimb(lh,lk,la);
+  if(rh&&rk&&ra)drawLimb(rh,rk,ra);
+  // Hands: Holistic supplies all 21 landmarks for each detected hand.
+  drawHand(r.leftHandLandmarks);drawHand(r.rightHandLandmarks);
+  drawFace(r.faceLandmarks);
+}
+
+function draw(){if(!stream||video.readyState<2)return;ctx.save();ctx.translate(canvas.width,0);ctx.scale(-1,1);ctx.drawImage(video,0,0,canvas.width,canvas.height);if(mode!=='original'){let img=ctx.getImageData(0,0,canvas.width,canvas.height);if(mode==='xray')img=processXray(img);if(mode==='invisibility')img=processInvisibility(img);ctx.putImageData(img,0,0)}if(mode==='xray'){requestTrackerFrame();drawAnatomy()}ctx.restore();$('modeLabel').textContent=`MODE: ${mode.toUpperCase()}`;raf=requestAnimationFrame(draw)}
 function setMode(next){mode=next;document.querySelectorAll('.effect').forEach(b=>b.classList.toggle('active',b.dataset.mode===mode));$('modeLabel').textContent=`MODE: ${mode.toUpperCase()}`;$('sampleStatus').textContent=mode==='invisibility'?'Sample every distinct colour in your cloth, then capture the empty background.':'Select Invisibility to configure cloth samples.'}
 canvas.addEventListener('click',e=>{if(sampling&&stream){sampleAt(e.clientX,e.clientY)}});
 $('sample').onclick=()=>{if(mode!=='invisibility'){setMode('invisibility')}if(!stream)return;sampling=!sampling;$('sample').textContent=sampling?'SAMPLING — CLICK CLOTH':'I. SAMPLE CLOTH COLOURS';$('sampleStatus').textContent=sampling?'Click each distinct cloth colour in the preview.':'Sampling paused.';canvas.style.cursor=sampling?'crosshair':'default';toast(sampling?'Click colour patches in the preview':'Sampling paused')};
 $('clearSamples').onclick=()=>{samples=[];renderSwatches();$('sampleStatus').textContent='Samples cleared. Start sampling again.';toast('Cloth samples cleared')};
-$('captureBg').onclick=()=>{if(!stream)return;const plate=document.createElement('canvas');plate.width=canvas.width;plate.height=canvas.height;plate.getContext('2d').drawImage(video,0,0,plate.width,plate.height);background=plate.getContext('2d').getImageData(0,0,plate.width,plate.height);$('resetBg').disabled=false;$('sampleStatus').textContent='Background captured. Return to frame wearing the sampled cloth.';toast('Empty background captured')};
+$('captureBg').onclick=()=>{if(!stream)return;const plate=document.createElement('canvas');plate.width=canvas.width;plate.height=canvas.height;const bctx=plate.getContext('2d');bctx.translate(plate.width,0);bctx.scale(-1,1);bctx.drawImage(video,0,0,plate.width,plate.height);background=plate.getContext('2d').getImageData(0,0,plate.width,plate.height);$('resetBg').disabled=false;$('sampleStatus').textContent='Background captured. Return to frame wearing the sampled cloth.';toast('Empty background captured')};
 $('resetBg').onclick=()=>{background=null;$('sampleStatus').textContent='Background reset. Capture a new empty background.';$('resetBg').disabled=true;toast('Background reset')};
 $('tolerance').oninput=()=>{$('tolValue').textContent=$('tolerance').value};
 document.querySelectorAll('.effect').forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
